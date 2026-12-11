@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+<title>KrowDecrypt - Descifrado local</title>
+<style>
+:root{color-scheme:dark;--bg:#111316;--panel:#1b1e23;--line:#343a43;--text:#f0f2f6;--muted:#b2bbc9;--accent:#e8edf6}*{box-sizing:border-box}body{font:16px system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;min-height:100vh;display:grid;place-items:center;padding:24px}main{width:min(100%,510px);background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:28px}h1{font-size:26px;margin:4px 0 6px}p{line-height:1.5;color:var(--muted);margin:0 0 20px}label{display:block;font-size:14px;font-weight:600;margin:18px 0 8px}input,button{width:100%;font:inherit;border-radius:9px;padding:12px;border:1px solid var(--line);background:#121419;color:var(--text)}input[type=file]{padding:10px}button{background:var(--accent);color:#101319;font-weight:700;cursor:pointer;margin-top:22px}button:disabled{opacity:.5;cursor:default}progress{width:100%;margin-top:18px;accent-color:#b9c7de}#status{margin-top:12px;min-height:24px;overflow-wrap:anywhere;font-size:14px}#save{display:block;text-align:center;margin:12px 0;color:#b9dcff}#save[hidden],progress[hidden]{display:none}.small{font-size:12px;color:var(--muted);margin-top:22px;border-top:1px solid var(--line);padding-top:16px}
+</style>
+</head>
+<body><main>
+<h1>KrowDecrypt</h1><p>Descifra archivos .cryp de KrowStore en tu dispositivo. No requiere inicio de sesion ni conexion a Internet.</p>
+<label for="file">Archivo cifrado</label><input id="file" type="file" accept=".cryp,application/octet-stream">
+<label for="key">Clave individual (Base64)</label><input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Introduce la clave del archivo">
+<label for="name">Nombre de salida (opcional)</label><input id="name" type="text" autocomplete="off" placeholder="Ejemplo: aplicacion.zip">
+<button id="go">Descifrar archivo</button><progress id="progress" max="100" value="0" hidden></progress><div id="status" role="status" aria-live="polite"></div><a id="save" hidden>Guardar archivo descifrado</a>
+<p class="small">Formato KROWCRY2. AES-256-GCM: cada bloque se autentica antes de entregar el archivo. La clave se usa localmente y no se guarda. Este formato no incluye el nombre ni la extension originales.</p>
+</main><script>
+'use strict';
+const BLOCK=1048576, MAX=1073741824;
+function decodeKey(s){
+  let raw;
+  try {raw=atob(s.trim().replace(/\\u002[bB]/g,'+').replace(/\\u002[fF]/g,'/').replace(/\\u003[dD]/g,'='));} catch {throw new Error('La clave no es Base64 valida.');}
+  if(raw.length!==32)throw new Error('La clave debe contener 32 bytes.');
+  return Uint8Array.from(raw,c=>c.charCodeAt(0));
+}
+async function decryptCryp(file, keyText, onProgress=()=>{}){
+  if(!globalThis.crypto?.subtle)throw new Error('Web Crypto no esta disponible. Abre esta pagina en Chrome o Edge actualizado.');
+  const h=new Uint8Array(await file.slice(0,24).arrayBuffer());
+  if(h.length!==24 || new TextDecoder().decode(h.subarray(0,8))!=='KROWCRY2')throw new Error('El archivo no es KROWCRY2.');
+  const sz=new DataView(h.buffer).getBigUint64(16,false);
+  if(sz<1n||sz>BigInt(MAX))throw new Error('Tamano original fuera del limite admitido.');
+  const size=Number(sz), blocks=Math.ceil(size/BLOCK);
+  if(file.size!==24+size+20*blocks)throw new Error('Archivo incompleto o con datos adicionales.');
+  const raw=decodeKey(keyText);
+  let key;
+  try {key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['decrypt']);} finally {raw.fill(0);}
+  let pos=24,done=0; const parts=[];
+  try {
+    for(let i=0;i<blocks;i++){
+      const n=Math.min(BLOCK,size-done);
+      const record=new Uint8Array(await file.slice(pos,pos+4+n+16).arrayBuffer());
+      if(record.length!==4+n+16||new DataView(record.buffer).getUint32(0,false)!==n)throw new Error('Longitud de bloque invalida.');
+      const iv=new Uint8Array(12), aad=new Uint8Array(32);
+      iv.set(h.subarray(8,16));new DataView(iv.buffer).setUint32(8,i,false);
+      aad.set(h);new DataView(aad.buffer).setUint32(24,i,false);new DataView(aad.buffer).setUint32(28,n,false);
+      let plain;
+      try {plain=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:aad,tagLength:128},key,record.subarray(4));} catch {throw new Error('Clave incorrecta o archivo alterado. No se genero ningun archivo.');}
+      if(plain.byteLength!==n)throw new Error('Bloque invalido.');
+      parts.push(plain);pos+=record.length;done+=n;onProgress(done/size*100);
+    }
+    if(pos!==file.size||done!==size)throw new Error('Tamano final incorrecto.');
+    return new Blob(parts,{type:'application/octet-stream'});
+  } finally {for(const p of parts)new Uint8Array(p).fill(0);}
+}
+const $=id=>document.getElementById(id);let url=null;
+$('go').addEventListener('click',async()=>{
+  if(url){URL.revokeObjectURL(url);url=null;}$('save').hidden=true;$('save').removeAttribute('href');
+  const file=$('file').files[0];if(!file){$('status').textContent='Selecciona un archivo .cryp.';return;}
+  if(!$('key').value.trim()){$('status').textContent='Introduce la clave.';return;}
+  $('go').disabled=$('file').disabled=$('key').disabled=$('name').disabled=true;
+  $('progress').hidden=false;$('progress').value=0;$('status').textContent='Descifrando y verificando...';
+  let keyText=$('key').value;$('key').value='';
+  try{
+    const job=decryptCryp(file,keyText,p=>$('progress').value=p);keyText='';
+    const blob=await job;
+    const sig=new Uint8Array(await blob.slice(0,4).arrayBuffer());
+    const zip=sig[0]===80&&sig[1]===75;
+    const name=($('name').value.trim()||file.name.replace(/\.cryp$/i,'')+(zip?'.zip':'.bin')).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_');
+    url=URL.createObjectURL(blob);$('save').href=url;$('save').download=name;$('save').hidden=false;$('save').textContent='Guardar '+name;
+    $('status').textContent='Descifrado correcto. Todos los bloques han sido autenticados.';$('save').click();
+  }catch(e){$('status').textContent=e.message||'No se pudo descifrar el archivo.';}
+  finally{keyText='';$('go').disabled=$('file').disabled=$('key').disabled=$('name').disabled=false;$('progress').hidden=true;}
+});
+window.addEventListener('pagehide',()=>{if(url)URL.revokeObjectURL(url);});
+</script></body></html>
